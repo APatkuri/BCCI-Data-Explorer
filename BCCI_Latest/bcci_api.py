@@ -19,10 +19,11 @@ import requests
 BFF_URL = "https://www.bcci.tv/api/bff/cms/matches"
 STATS_URL = "https://stats.bcci.tv/match/{status}/"
 
-# stats.bcci.tv honours arbitrarily large page sizes, so a season fits in one
-# request. Kept below the observed 5000-row truncation point of the *unfiltered*
-# endpoint, which we never rely on anyway.
-PAGE_SIZE = 1000
+# stats.bcci.tv takes ~0.25s per match returned, and its gateway gives up with a
+# 504 somewhere past ~60s. One 1000-row page held a whole season until domestic
+# results passed ~700 matches (Dec 2026: 1244), then timed out every run. 50
+# rows is ~12-17s a page -- deep pages are slower -- leaving plenty of headroom.
+PAGE_SIZE = 50
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "

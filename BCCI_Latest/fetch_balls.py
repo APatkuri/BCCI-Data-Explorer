@@ -140,6 +140,8 @@ def commentary_rows(payload):
                 rows.append({
                     **innings_meta,
                     **over_meta,
+                    # Consumed by build_match_table; never written out.
+                    "_batter_id": ball.get("batting_player_id"),
                     "overs_unique": ball.get("overs_unique"),
                     "display_overs": ball.get("display_overs"),
                     "runs": ball.get("runs"),
@@ -151,6 +153,55 @@ def commentary_rows(payload):
 
     rows.sort(key=lambda r: (r["innings_number"], _over_sort_key(r["overs_unique"])))
     return rows
+
+
+def player_lookups(scorecard: dict | None, commentary: dict | None,
+                   tracked: list[dict]) -> tuple[dict, dict, dict]:
+    """``(batters, bowlers, teams)`` for filling player columns on every ball.
+
+    Tracking and wagon only describe the balls they cover -- wagon is scoring
+    shots only -- so without tracking, dot balls and wickets had no batter or
+    bowler. The scorecard covers everyone and uses the same short names
+    ('SV Samson'), so it is the fallback:
+
+    * ``batters``: player_id -> {name, hand}
+    * ``bowlers``: the commentary's per-over bowler name -> {id, type_simple,
+      plus hand/technique/type_id copied from any tracked ball they bowled}
+    * ``teams``: team_id -> name, to name the fielding side
+
+    Hand, technique and type_id are not in the scorecard in that form and are
+    not derived from abbreviations like 'RFM', whose mapping is not one-to-one.
+    """
+    scorecard = scorecard or {}
+    batters, bowlers = {}, {}
+
+    for side in ("team1", "team2"):
+        for player in (scorecard.get(side) or {}).get("players") or []:
+            batters[player.get("player_id")] = {
+                "batting_player_name": player.get("player_name"),
+                "batting_player_hand": player.get("batting_hand"),
+            }
+
+    for innings in scorecard.get("innings") or []:
+        for bowler in innings.get("bowling") or []:
+            bowlers[bowler.get("bowler_name")] = {
+                "bowling_player_id": bowler.get("bowler_id"),
+                "bowling_type_simple": bowler.get("bowling_type"),
+            }
+
+    by_id = {b["bowling_player_id"]: b for b in bowlers.values()}
+    for record in tracked:
+        bowler = by_id.get(record.get("bowling_player_id"))
+        if bowler is not None:
+            for field in ("bowling_player_hand", "bowling_technique", "bowling_type_id"):
+                bowler.setdefault(field, record.get(field))
+
+    teams = {}
+    for side in ("team1", "team2"):
+        team = (commentary or {}).get(side) or {}
+        teams[team.get("id")] = team.get("name")
+
+    return batters, bowlers, teams
 
 
 def _over_sort_key(overs_unique):
@@ -171,6 +222,11 @@ def build_match_table(gid, payloads):
     beehive = index_tracking(payloads.get("beehive"))
     spider = index_wagon(payloads.get("wagon"), "spider_data")
     catches = index_wagon(payloads.get("wagon"), "catch_map")
+
+    batters, bowlers, teams = player_lookups(
+        payloads.get("scorecard"), commentary,
+        [*pitchmap.values(), *beehive.values(), *spider.values()],
+    )
 
     summary = payloads.get("summary") or {}
     info = (payloads.get("pitchmap") or payloads.get("beehive") or {}).get("info") or {}
@@ -197,6 +253,23 @@ def build_match_table(gid, payloads):
         source = pm or bh or sp or {}
         for field in SHARED_TRACKING:
             row[field] = row.get(field) or source.get(field)
+
+        # Fallback for balls no tracking/wagon record covers: who faced comes
+        # from the commentary, who bowled from the over, names from the scorecard.
+        batter_id = row.pop("_batter_id", None)
+        fallback = {
+            "batting_player_id": batter_id,
+            **batters.get(batter_id, {}),
+            "bowling_player_name": row.get("over_bowler_name"),
+            **bowlers.get(row.get("over_bowler_name"), {}),
+        }
+        bowling_team = [t for t in teams if t != row.get("batting_team_id")]
+        if len(bowling_team) == 1:
+            fallback["bowling_team_id"] = bowling_team[0]
+            fallback["bowling_team_name"] = teams[bowling_team[0]]
+        for field in SHARED_TRACKING:
+            if row.get(field) is None:
+                row[field] = fallback.get(field)
 
         for field in PITCHMAP_ONLY:
             row[field] = (pm or {}).get(field)

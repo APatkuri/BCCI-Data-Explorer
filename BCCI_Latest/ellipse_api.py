@@ -32,8 +32,10 @@ import requests
 
 BASE_URL = "https://epr.ellipsedata.com/redirect/1/match/{gid}/{endpoint}"
 
-# Static key lifted from the bcci.tv frontend. If responses start coming back
-# 401/403, this is the first thing to re-check against the site.
+# Static key lifted from the bcci.tv frontend. Access is scoped per key: this
+# one has been refused pitchmap/beehive (403) since ~Nov 2026 -- bcci.tv shows
+# neither -- so a 403 there is expected. Re-check the key against the site only
+# if commentary starts failing.
 EDAK = "dREj-f+6etraCroX6"
 
 HEADERS = {
@@ -73,7 +75,11 @@ def fetch_endpoint(session, gid, endpoint, timeout=90, retries=3):
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError) as exc:
-            if attempt == retries - 1:
+            # A 4xx is a refusal, not a blip -- retrying only adds sleeps.
+            # 429 (rate limited) is the exception: that one does pass.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            refused = status is not None and 400 <= status < 500 and status != 429
+            if refused or attempt == retries - 1:
                 print(f"    ! {endpoint}: {exc}")
                 return None
             time.sleep(2 * (attempt + 1))
