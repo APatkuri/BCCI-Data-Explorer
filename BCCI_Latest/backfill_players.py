@@ -15,6 +15,12 @@ Names can change upstream between fetches ('V Chakaravarthy' later became
 file already uses for that player id where there is one, keeping one spelling
 per player within a file.
 
+It also repairs match identity in tables written without tracking: those took
+``match_id`` from ``summary.event_id`` -- the tour/event id, shared by every
+match in it, which joins to nothing in matches.csv -- and had no
+``match_name``/``comp_id``. The correct values come from matches.csv by gid,
+in both the ball table and ball_coverage.csv. No network needed for that.
+
 Usage:
     python backfill_players.py --dry-run        # report only, write nothing
     python backfill_players.py                  # every table with blanks
@@ -27,7 +33,13 @@ import time
 import pandas as pd
 
 from ellipse_api import fetch_endpoint, make_session
-from fetch_balls import SHARED_TRACKING, all_ball_files, build_match_table
+from fetch_balls import (
+    COVERAGE_CSV,
+    SHARED_TRACKING,
+    all_ball_files,
+    build_match_table,
+    load_index,
+)
 
 PLAYER_COLS = list(SHARED_TRACKING)
 KEY = ["innings_number", "overs_unique"]
@@ -104,6 +116,34 @@ def propagate_bowler_attrs(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     return out, filled
 
 
+def repair_identity(df: pd.DataFrame, index_row: dict | None) -> tuple[pd.DataFrame, bool]:
+    """Set match_id/match_name/comp_id from the index when the table lacks comp_id.
+
+    A blank ``comp_id`` on every row marks a table built without tracking,
+    whose ``match_id`` is the wrong (event) id. Tables with tracking already
+    carry the index's values and are returned untouched.
+    """
+    if not index_row or df["comp_id"].notna().any():
+        return df, False
+    out = df.copy()
+    out["match_id"] = index_row["match_id"]
+    out["match_name"] = index_row["name"] or None
+    out["comp_id"] = index_row["comp_id"] or None
+    return out, True
+
+
+def repair_coverage(gids: set, index: dict) -> int:
+    """Apply the same match_id/match_name fix to ball_coverage.csv rows."""
+    if not gids:
+        return 0
+    cov = pd.read_csv(COVERAGE_CSV, dtype=str, keep_default_na=False)
+    rows = cov["gid"].isin(gids)
+    cov.loc[rows, "match_id"] = cov.loc[rows, "gid"].map(lambda g: index[g]["match_id"])
+    cov.loc[rows, "match_name"] = cov.loc[rows, "gid"].map(lambda g: index[g]["name"])
+    cov.to_csv(COVERAGE_CSV, index=False)
+    return int(rows.sum())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gid", nargs="+", help="only these matches")
@@ -118,6 +158,8 @@ def main():
 
     session = make_session()
     totals = {"files": 0, "cells": 0, "skipped": 0, "failed": 0}
+    index = load_index()
+    identity_fixed = set()
 
     for path in files:
         gid = path.rsplit("/", 1)[-1][:-4]
@@ -137,19 +179,27 @@ def main():
                 print(f"  {gid[:8]} FAILED: commentary/scorecard unavailable, names left as is")
 
         out, copied = propagate_bowler_attrs(out)
-        if not filled and not copied:
+        out, fixed = repair_identity(out, index.get(gid))
+        if fixed:
+            identity_fixed.add(gid)
+        if not filled and not copied and not fixed:
             totals["skipped"] += 1
             continue
 
         before = old["batting_player_name"].isna().mean()
         after = out["batting_player_name"].isna().mean()
         print(f"  {gid[:8]} {len(old):5d} balls | names missing {before:4.0%} -> {after:4.0%} "
-              f"| {filled} cells filled, {copied} bowler attrs copied")
+              f"| {filled} cells filled, {copied} bowler attrs copied"
+              + (" | match identity fixed" if fixed else ""))
 
         if not args.dry_run:
             out.to_csv(path, index=False)
         totals["files"] += 1
         totals["cells"] += filled + copied
+
+    if identity_fixed and not args.dry_run:
+        n = repair_coverage(identity_fixed, index)
+        print(f"ball_coverage.csv: match identity fixed on {n} row(s)")
 
     verb = "would fill" if args.dry_run else "filled"
     print(f"\n{totals['files']} file(s): {verb} {totals['cells']} cells; "

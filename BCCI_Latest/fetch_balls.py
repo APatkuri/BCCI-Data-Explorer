@@ -55,13 +55,19 @@ SPIDER_ONLY = (
 )
 
 
-def load_class_map():
-    """gid -> class_names from the index, for foldering ball tables."""
+INDEX_COLS = ["gid", "class_names", "match_id", "name", "comp_id"]
+
+
+def load_index() -> dict[str, dict]:
+    """gid -> its matches.csv row (class, match_id, name, comp_id).
+
+    Used for foldering ball tables, and as the source of match identity when
+    there is no tracking payload to take it from.
+    """
     if not os.path.exists(MATCHES_CSV):
         return {}
-    df = pd.read_csv(MATCHES_CSV, dtype=str, keep_default_na=False,
-                     usecols=["gid", "class_names"])
-    return dict(zip(df["gid"], df["class_names"]))
+    df = pd.read_csv(MATCHES_CSV, dtype=str, keep_default_na=False, usecols=INDEX_COLS)
+    return {row["gid"]: row for row in df.to_dict("records")}
 
 
 def ball_path(gid, class_names):
@@ -213,8 +219,13 @@ def _over_sort_key(overs_unique):
         return (0, 0)
 
 
-def build_match_table(gid, payloads):
-    """Join every endpoint onto the commentary spine. Returns (DataFrame, coverage)."""
+def build_match_table(gid, payloads, index_row=None):
+    """Join every endpoint onto the commentary spine. Returns (DataFrame, coverage).
+
+    ``index_row`` is the match's matches.csv row. Match identity comes from the
+    tracking ``info`` block when there is one, else from the index -- never
+    from ``summary.event_id``, which is a different id that joins to nothing.
+    """
     commentary = payloads.get("commentary")
     rows = commentary_rows(commentary)
 
@@ -231,11 +242,13 @@ def build_match_table(gid, payloads):
     summary = payloads.get("summary") or {}
     info = (payloads.get("pitchmap") or payloads.get("beehive") or {}).get("info") or {}
 
+    index_row = index_row or {}
+
     match_meta = {
         "gid": gid,
-        "match_id": info.get("id") or summary.get("event_id"),
-        "match_name": info.get("match_name") or summary.get("title"),
-        "comp_id": info.get("comp_id"),
+        "match_id": info.get("id") or index_row.get("match_id") or None,
+        "match_name": info.get("match_name") or index_row.get("name") or summary.get("title"),
+        "comp_id": info.get("comp_id") or index_row.get("comp_id") or None,
         "comp_name": info.get("comp_name") or summary.get("comp_name"),
         "comp_season": summary.get("comp_season"),
         "ground_name": info.get("ground_name") or summary.get("ground_name"),
@@ -349,7 +362,7 @@ def scrape(gids, raw=False, refresh=False):
     """
     os.makedirs(BALLS_DIR, exist_ok=True)
     session = make_session()
-    class_map = load_class_map()
+    index = load_index()
     coverage_rows, failed = [], []
     print(f"{len(gids)} match(es) to fetch\n")
 
@@ -374,7 +387,7 @@ def scrape(gids, raw=False, refresh=False):
                 log(f"  {gid[:8]} no commentary, skipped")
                 continue
 
-            df, coverage = build_match_table(gid, payloads)
+            df, coverage = build_match_table(gid, payloads, index.get(gid))
             if df.empty:
                 totals["skipped"] += 1
                 log(f"  {gid[:8]} no balls, skipped")
@@ -386,7 +399,7 @@ def scrape(gids, raw=False, refresh=False):
             df = enrich(df)
 
             # Index class is richer than the commentary's own label, so prefer it.
-            class_names = class_map.get(gid) or coverage.get("class_name") or ""
+            class_names = (index.get(gid) or {}).get("class_names") or coverage.get("class_name") or ""
             out_path = ball_path(gid, class_names)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
